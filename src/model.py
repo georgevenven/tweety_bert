@@ -26,6 +26,10 @@ class CustomMultiHeadAttention(nn.Module):
             self.Er = nn.Parameter(torch.randn(max_len, self.depth))
             # Adjust skew operation
             self.register_buffer("zero_pad", torch.zeros((1, 1, 1, max_len)))
+        elif pos_enc_type == "relative_bidirectional":
+            self.max_len = max_len
+            # One embedding per offset (key - query), from -(max_len - 1) to max_len - 1
+            self.Er = nn.Parameter(torch.randn(2 * max_len - 1, self.depth))
 
     def split_heads(self, x, batch_size):
         x = x.view(batch_size, -1, self.num_heads, self.depth)
@@ -43,15 +47,21 @@ class CustomMultiHeadAttention(nn.Module):
         V_split = self.split_heads(V, batch_size)
 
         # code from  https://jaketae.github.io/study/relative-positional-encoding/
-        if self.pos_enc_type == "relative":
+        if self.pos_enc_type in ("relative", "relative_bidirectional"):
             seq_len = Q.size(1)
             if seq_len > self.max_len:
                 raise ValueError("Sequence length exceeds model capacity")
 
             # Compute relative positional encodings with skew operation
-            Er = self.Er[:seq_len, :]
-            QEr = torch.matmul(Q_split, Er.transpose(-2, -1))
-            Srel = self.skew(QEr)
+            if self.pos_enc_type == "relative_bidirectional":
+                # Offset 0 sits at index max_len - 1, so keep the 2 * seq_len - 1 offsets around it
+                Er = self.Er[self.max_len - seq_len:self.max_len + seq_len - 1, :]
+                QEr = torch.matmul(Q_split, Er.transpose(-2, -1))
+                Srel = self.skew_bidirectional(QEr)
+            else:
+                Er = self.Er[:seq_len, :]
+                QEr = torch.matmul(Q_split, Er.transpose(-2, -1))
+                Srel = self.skew(QEr)
             output, attention_weights = scaled_dot_product_attention(Q_split, K_split, V_split, Srel, mask)
         else:
             output, attention_weights = scaled_dot_product_attention(Q_split, K_split, V_split, mask)
@@ -61,6 +71,13 @@ class CustomMultiHeadAttention(nn.Module):
 
         return {'output': output, 'attention_weights': attention_weights, 'Q': Q, 'K': K, 'V': V}
 
+    # NOTE: known bug, kept only so checkpoints trained with pos_enc_type="relative" still reproduce.
+    # This is the causal (decoder) skew, but TweetyBERT attends in both directions. For query i, key j:
+    #   j <= i      correct: query i with the embedding for offset j - i
+    #   j == i + 1  always 0 (the padding column)
+    #   j >= i + 2  uses query i + 1 instead of query i, and reuses embeddings meant for past offsets
+    # Offsets also shift if seq_len < max_len, so pad inputs to the full context.
+    # New models should use pos_enc_type="relative_bidirectional" (skew_bidirectional below).
     def skew(self, QEr):
         # Dynamically create zero padding based on the shape of QEr
         batch_size, num_heads, seq_len, _ = QEr.shape
@@ -70,6 +87,15 @@ class CustomMultiHeadAttention(nn.Module):
         reshaped = padded_QEr.reshape(batch_size, num_heads, seq_len + 1, seq_len)
         Srel = reshaped[:, :, 1:].contiguous()
         return Srel
+
+    def skew_bidirectional(self, QEr):
+        # QEr: (batch, heads, seq_len, 2 * seq_len - 1), where column c is offset c - (seq_len - 1).
+        # Returns Srel: (batch, heads, seq_len, seq_len), where Srel[i, j] = query i . Er[offset j - i].
+        batch_size, num_heads, seq_len, num_offsets = QEr.shape
+        padded_QEr = F.pad(QEr, (0, 1)).reshape(batch_size, num_heads, 2 * seq_len * seq_len)
+        padded_QEr = F.pad(padded_QEr, (0, seq_len - 1))
+        reshaped = padded_QEr.reshape(batch_size, num_heads, seq_len + 1, num_offsets)
+        return reshaped[:, :, :seq_len, seq_len - 1:]
 
 class CustomEncoderBlock(nn.Module):
     def __init__(self, d_model, num_heads, ffn_dim, dropout, pos_enc_type, length):
@@ -159,7 +185,7 @@ class PositionalEncoding(torch.nn.Module):
         return x + self.pe[:, :x.size(1), :]
 
 class TweetyBERT(nn.Module):
-    def __init__(self, d_transformer, nhead_transformer, num_freq_bins, num_labels, dropout=0.1, transformer_layers=3, dim_feedforward=128, m = 33, p = 0.01, alpha = 1, length = 500, pos_enc_type="relative", device=None):
+    def __init__(self, d_transformer, nhead_transformer, num_freq_bins, num_labels, dropout=0.1, transformer_layers=3, dim_feedforward=128, m = 33, p = 0.01, alpha = 1, length = 500, pos_enc_type="relative_bidirectional", device=None):
         super(TweetyBERT, self).__init__()
         self.num_labels = num_labels
         self.dropout = dropout
@@ -317,7 +343,7 @@ class TweetyBERT(nn.Module):
             x = self.learned_pos_embedding(x)
 
         # if relative or none do nothing because its handled elsewhere 
-        elif self.pos_enc_type == "relative" or self.pos_enc_type == None:
+        elif self.pos_enc_type in ("relative", "relative_bidirectional", None):
             pass 
 
         intermediate_outputs["pos_enc"] = x.clone().permute(0,2,1)
@@ -359,7 +385,7 @@ class TweetyBERT(nn.Module):
             x = self.learned_pos_embedding(x)
 
         # if relative or none do nothing because its handled elsewhere 
-        elif self.pos_enc_type == "relative" or self.pos_enc_type == None:
+        elif self.pos_enc_type in ("relative", "relative_bidirectional", None):
             pass 
 
         x, all_outputs = self.transformer_forward(x)

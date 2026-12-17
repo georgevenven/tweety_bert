@@ -81,6 +81,8 @@ class ExperimentRunner:
                 print("Experiment stopped to prevent model loading issues. Please ensure compatibility or start a new experiment.")
                 return
             else:
+                # Keep the encoding the checkpoint was trained with, whatever the current default is
+                config['pos_enc_type'] = loaded_config['pos_enc_type']
                 loaded_config.update(config)  # Update loaded config with new values, prioritizing passed config
                 config = loaded_config
 
