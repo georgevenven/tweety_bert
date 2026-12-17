@@ -63,7 +63,8 @@ if __name__ == "__main__":
     parser.add_argument("--m", type=int, default=250)
     parser.add_argument("--p", type=float, default=0.01)
     parser.add_argument("--alpha", type=float, default=1)
-    parser.add_argument("--pos_enc_type", type=str, default="relative")
+    parser.add_argument("--pos_enc_type", type=str, default="relative_bidirectional",
+                        help="'relative' is the legacy encoding with a known bug; see skew() in model.py")
     parser.add_argument("--pitch_shift", type=bool, default=True)
     parser.add_argument("--learning_rate", type=float, default=3e-4)
     parser.add_argument("--max_steps", type=float, default=1e5)
